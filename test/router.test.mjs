@@ -427,10 +427,11 @@ test('precision policy excludes fp6/int8 and untrusted unknown, but allows trust
     endpoint('small-int8', 0.01, 0.01, 0.001, { quantization: 'int8' }),
     endpoint('small-unknown', 0.01, 0.01, 0.001, { quantization: 'unknown' }),
     endpoint('cloudflare', 0.05, 0.20, 0.001, { quantization: 'unknown', context_length: 1_048_576 }),
+    endpoint('meta', 0.06, 0.20, 0.002, { quantization: 'unknown', context_length: 1_048_576 }),
     endpoint('deepinfra/fp8', 0.09, 0.29, 0.003, { quantization: 'fp8', context_length: 1_048_576 }),
   ];
   const withTrusted = rankEndpoints({ endpoints, body: { model: MODEL, input: 'hi' }, history: [] });
-  assert.deepEqual(withTrusted.map(r => r.tag), ['cloudflare', 'deepinfra/fp8']);
+  assert.deepEqual(withTrusted.map(r => r.tag), ['cloudflare', 'meta', 'deepinfra/fp8']);
   assert.equal(withTrusted[0].quantization, 'unknown');
   assert.deepEqual(pinnedProvider({}, 'cloudflare', endpoints, 'unknown').quantizations, ['unknown']);
 

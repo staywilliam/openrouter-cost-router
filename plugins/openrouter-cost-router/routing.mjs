@@ -8,6 +8,7 @@ export const DEFAULT_TRUSTED_UNKNOWN = [
   'cloudflare', 'alibaba', 'baidu', 'openai', 'anthropic', 'mistral', 'cohere',
   'nvidia', 'digitalocean', 'fireworks', 'together', 'deepinfra', 'baseten',
   'coreweave', 'anyscale', 'modal', 'groq', 'cerebras', 'sambanova',
+  'meta', 'xiaomi', 'tencent', 'z-ai', 'minimax', 'moonshotai', 'x-ai', 'upstage',
 ];
 export const CAPABILITY_MODES = ['full', 'standard', 'request'];
 const PRICE_FIELDS = [
