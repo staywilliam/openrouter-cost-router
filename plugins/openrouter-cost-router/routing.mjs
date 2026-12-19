@@ -1,6 +1,7 @@
 const PER_MILLION = 1_000_000;
 // OpenRouter's session affinity window is a routing heuristic, not a cache TTL.
 const SESSION_AFFINITY_MS = 60 * 60_000;
+const TELEMETRY_PRIOR_SAMPLES = 5;
 export const DEFAULT_MIN_CONTEXT_LENGTH = 272_000;
 export const HIGH_PRECISION_FORMATS = ['fp8', 'mxfp8', 'fp16', 'bf16', 'fp32'];
 export const DEFAULT_TRUSTED_UNKNOWN = [
@@ -94,14 +95,41 @@ function averageUsage(rows) {
   return totals;
 }
 
-function providerForecasts(samples, tag, ownSamples, telemetry, options) {
+function providerForecasts(samples, tag, ownSamples, telemetry, options, isColdStart) {
   const mode = options.cacheMode ?? 'auto';
   const platformHit = typeof telemetry?.cacheHitRate === 'number'
     && telemetry.cacheHitRate >= 0 && telemetry.cacheHitRate <= 1
     ? telemetry.cacheHitRate : null;
+  const coldFallbackHit = typeof options.coldStartCacheRate === 'number'
+    && options.coldStartCacheRate > 0 && options.coldStartCacheRate <= 1
+    ? options.coldStartCacheRate : null;
   const own = ownSamples && averageUsage(ownSamples);
+  const ownCount = ownSamples?.length ?? 0;
+
   return samples.map(sample => {
     if (mode === 'platform' && platformHit !== null) {
+      const cached = sample.input * platformHit;
+      const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
+      return { ...sample, cached, writes };
+    }
+    if (isColdStart) {
+      const futureHit = mode === 'local' ? coldFallbackHit : (platformHit ?? coldFallbackHit);
+      if (futureHit !== null) {
+        return { ...sample, cached: sample.input * futureHit, writes: 0 };
+      }
+      return sample;
+    }
+    if (mode === 'auto' && platformHit !== null) {
+      if (own?.input > 0) {
+        // Blend sparse local history (e.g. a single cold-start turn) with the
+        // platform steady-state hit rate so one cold turn does not penalize a provider.
+        const ownHit = own.cached / own.input;
+        const blendedHit = (ownCount * ownHit + TELEMETRY_PRIOR_SAMPLES * platformHit)
+          / (ownCount + TELEMETRY_PRIOR_SAMPLES);
+        const cached = sample.input * blendedHit;
+        const writes = Math.min(sample.input * own.writes / own.input, Math.max(0, sample.input - cached));
+        return { ...sample, cached, writes };
+      }
       const cached = sample.input * platformHit;
       const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
       return { ...sample, cached, writes };
@@ -109,11 +137,6 @@ function providerForecasts(samples, tag, ownSamples, telemetry, options) {
     if (own?.input > 0 && sample.endpoint !== tag) {
       const cached = sample.input * own.cached / own.input;
       const writes = sample.input * own.writes / own.input;
-      return { ...sample, cached, writes };
-    }
-    if (mode === 'auto' && !own && platformHit !== null && sample.cached > 0) {
-      const cached = sample.input * platformHit;
-      const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
       return { ...sample, cached, writes };
     }
     return sample;
@@ -373,7 +396,7 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
       const implicitWarmInput = active && sameEndpoint && previous.cached === 0 && previous.writes === 0
         && canCache && endpoint.supports_implicit_caching !== false
         ? previous.input : 0;
-      const forecasts = providerForecasts(samples, tag, ownSamples, endpoint.telemetry, options);
+      const forecasts = providerForecasts(samples, tag, ownSamples, endpoint.telemetry, options, !history.length);
       const billable = [];
       let totalUsd = 0;
       let totalCacheRate = 0;

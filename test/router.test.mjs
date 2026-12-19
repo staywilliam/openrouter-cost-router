@@ -591,3 +591,36 @@ test('pre-launch UI renders capability comparison and applies interactive toggle
   assert.deepEqual(result.options.only, ['tenstorrent/fp8']);
   assert.match(written, /已锁定端点: tenstorrent\/fp8/);
 });
+
+test('cold start evaluates future cache hits and a single cold turn does not flip the next session', () => {
+  const endpoints = [
+    endpoint('fireworks/spot/flex', 0.0375, 0.30, 0.0000, {
+      quantization: 'unknown', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.96, moderationRequired: false, isProvisional: false },
+    }),
+    endpoint('expensive-cache', 0.020, 0.30, 0.015, {
+      quantization: 'fp8', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.96, moderationRequired: false, isProvisional: false },
+    }),
+    endpoint('cloudflare', 0.075, 0.30, 0.0001, {
+      quantization: 'unknown', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.94, moderationRequired: false, isProvisional: false },
+    }),
+  ];
+  // Cold start (empty history): future cache hit rate beats cheap-input/expensive-cache trap
+  const cold = rankEndpoints({
+    endpoints, body: { model: MODEL, input: 'a'.repeat(32_000) }, history: [],
+    options: { coldStartCacheRate: 0.95 },
+  });
+  assert.equal(cold[0].tag, 'fireworks/spot/flex');
+  assert.ok(cold[0].forecast.cached > 0);
+
+  // After 1 cold Turn-1 sample (51.8% hit), a second new session still keeps fireworks/spot/flex
+  // instead of unfairly flipping to cloudflare due to apples-to-oranges local vs platform hit rate.
+  const firstTurn = [{ endpoint: 'fireworks/spot/flex', input: 8102, cached: 4196, writes: 0, output: 36, reasoning: 24 }];
+  const nextSession = rankEndpoints({
+    endpoints, body: { model: MODEL, input: 'summary' }, history: firstTurn,
+    options: { coldStartCacheRate: 0.95 },
+  });
+  assert.equal(nextSession[0].tag, 'fireworks/spot/flex');
+});

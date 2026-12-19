@@ -157,6 +157,7 @@ function loadOptions() {
     excludeProvisional: boolEnv('OPENROUTER_ROUTER_EXCLUDE_PROVISIONAL', true),
     excludeFlex: boolEnv('OPENROUTER_ROUTER_EXCLUDE_FLEX', false),
     cacheMode: enumEnv('OPENROUTER_ROUTER_CACHE_MODE', ['auto', 'local', 'platform'], 'auto'),
+    coldStartCacheRate: numberEnv('OPENROUTER_ROUTER_COLD_START_CACHE_RATE', 0.95, value => value >= 0 && value <= 1),
     useTelemetry: boolEnv('OPENROUTER_ROUTER_USE_TELEMETRY', true),
     maxCacheRead: numberEnv('OPENROUTER_ROUTER_MAX_CACHE_READ', undefined, value => value >= 0),
     fallbackRatio: numberEnv('OPENROUTER_ROUTER_FALLBACK_RATIO', 1, value => value >= 1),
