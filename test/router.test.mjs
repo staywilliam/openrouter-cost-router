@@ -3,12 +3,16 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { DEFAULT_MODEL } from '../plugins/openrouter-cost-router/cli.mjs';
 import { createGateway, httpServer } from '../plugins/openrouter-cost-router/gateway.mjs';
 import { openHistory } from '../plugins/openrouter-cost-router/history.mjs';
 import { pinnedProvider, rankEndpoints, responseUsage } from '../plugins/openrouter-cost-router/routing.mjs';
+import { attachTelemetry, parsePageTelemetry } from '../plugins/openrouter-cost-router/telemetry.mjs';
+import { renderDashboard, runPrelaunchUi } from '../plugins/openrouter-cost-router/ui.mjs';
 
-const MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+const MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 const KEY = 'openrouter-mock-api-key';
 const BASE = 'http://127.0.0.1';
 const AT = Date.UTC(2026, 10, 26, 9, 0);
@@ -411,4 +415,178 @@ test('real HTTP loopback delivers SSE data before the completed response',
     received += decoder.decode(result.value, { stream: true });
   }
   assert.equal(received + decoder.decode(), delta + completion);
+});
+
+test('default launcher model points to DeepSeek V4.1 Flash 1214', () => {
+  assert.equal(DEFAULT_MODEL, 'deepseek/deepseek-v4.1-flash-1214');
+});
+
+test('precision policy excludes fp6/int8 and untrusted unknown, but allows trusted big-company unknown', async t => {
+  const endpoints = [
+    endpoint('small-fp6', 0.01, 0.01, 0.001, { quantization: 'fp6' }),
+    endpoint('small-int8', 0.01, 0.01, 0.001, { quantization: 'int8' }),
+    endpoint('small-unknown', 0.01, 0.01, 0.001, { quantization: 'unknown' }),
+    endpoint('cloudflare', 0.05, 0.20, 0.001, { quantization: 'unknown', context_length: 1_048_576 }),
+    endpoint('deepinfra/fp8', 0.09, 0.29, 0.003, { quantization: 'fp8', context_length: 1_048_576 }),
+  ];
+  const withTrusted = rankEndpoints({ endpoints, body: { model: MODEL, input: 'hi' }, history: [] });
+  assert.deepEqual(withTrusted.map(r => r.tag), ['cloudflare', 'deepinfra/fp8']);
+  assert.equal(withTrusted[0].quantization, 'unknown');
+  assert.deepEqual(pinnedProvider({}, 'cloudflare', endpoints, 'unknown').quantizations, ['unknown']);
+
+  const strictOnly = rankEndpoints({
+    endpoints, body: { model: MODEL, input: 'hi' }, history: [],
+    options: { allowTrustedUnknown: false },
+  });
+  assert.deepEqual(strictOnly.map(r => r.tag), ['deepinfra/fp8']);
+
+  // Gateway pins unknown cleanly for trusted big-company providers
+  const history = openHistory(':memory:', 'fixture');
+  t.after(() => history.close());
+  let sentProvider;
+  const gateway = createGateway({ apiKey: KEY, history, fetcher: async (url, init) => {
+    if (url.pathname.endsWith('/endpoints')) return Response.json({ data: { endpoints } });
+    sentProvider = JSON.parse(init.body).provider;
+    return Response.json(usage('gen-trusted'));
+  } });
+  assert.equal((await gateway(local('/v1/responses', { model: MODEL, input: 'hello' }))).status, 200);
+  assert.deepEqual(sentProvider.only, ['cloudflare']);
+  assert.deepEqual(sentProvider.quantizations, ['unknown']);
+});
+
+test('context threshold defaults to 272_000 and capability modes filter incomplete endpoints', () => {
+  const endpoints = [
+    endpoint('short-ctx', 0.01, 0.01, 0.001, { context_length: 262_144, supported_parameters: ['tools', 'structured_outputs'] }),
+    endpoint('tenstorrent/fp8', 0.05, 0.25, 0.002, {
+      context_length: 1_048_576, supported_parameters: ['tools'], supports_tool_choice: { required: false },
+    }),
+    endpoint('no-req-tool', 0.06, 0.25, 0.002, {
+      context_length: 272_000, supported_parameters: ['tools', 'structured_outputs'], supports_tool_choice: { required: false },
+    }),
+    endpoint('complete-ep', 0.08, 0.25, 0.002, {
+      context_length: 1_048_576, supported_parameters: ['tools', 'structured_outputs'], supports_tool_choice: { required: true },
+    }),
+  ];
+  const full = rankEndpoints({ endpoints, body: {}, history: [], options: { capabilities: 'full' } });
+  assert.deepEqual(full.map(r => r.tag), ['complete-ep']);
+  const standard = rankEndpoints({ endpoints, body: {}, history: [], options: { capabilities: 'standard' } });
+  assert.deepEqual(standard.map(r => r.tag), ['no-req-tool', 'complete-ep']);
+  const requestMode = rankEndpoints({
+    endpoints,
+    body: { text: { format: { type: 'json_schema' } }, tool_choice: 'required' },
+    history: [],
+    options: { capabilities: 'request' },
+  });
+  assert.deepEqual(requestMode.map(r => r.tag), ['complete-ep']);
+});
+
+test('sorting prefers cost, then cache read rate, then uptime, then throughput', () => {
+  const endpoints = [
+    endpoint('low-up-fast', 0.05, 0.20, 0.002, { uptime_last_1d: 98.0, throughput_last_30m: { p50: 300 } }),
+    endpoint('high-up-slow', 0.05, 0.20, 0.002, { uptime_last_1d: 100.0, throughput_last_30m: { p50: 80 } }),
+    endpoint('high-up-fast', 0.05, 0.20, 0.002, { uptime_last_1d: 100.0, throughput_last_30m: { p50: 150 } }),
+    endpoint('cheaper-cache', 0.05, 0.20, 0.001, { uptime_last_1d: 95.0, throughput_last_30m: { p50: 40 } }),
+  ];
+  const ranked = rankEndpoints({ endpoints, body: { input: 'hello' }, history: [] });
+  assert.deepEqual(ranked.map(r => r.tag), ['cheaper-cache', 'high-up-fast', 'high-up-slow', 'low-up-fast']);
+});
+
+test('implicit caching first turn warms the same endpoint while still allowing cheaper rebuild switch', () => {
+  const session = { endpoint: 'current', recordedAt: AT, input: 100_000, cached: 0, writes: 0, output: 100, reasoning: 0 };
+  const current = endpoint('current', 0.10, 0.30, 0.002);
+  const slightlyCheaper = endpoint('slightly-cheaper', 0.09, 0.29, 0.002);
+  const dramaticallyCheaper = endpoint('super-cheap', 0.001, 0.001, 0.0001);
+
+  const stay = rankEndpoints({
+    endpoints: [current, slightlyCheaper], body: {}, history: [session], session, now: new Date(AT + 60_000),
+  });
+  assert.equal(stay[0].tag, 'current');
+  assert.equal(stay[0].forecast.cached, 100_000);
+
+  const canSwitch = rankEndpoints({
+    endpoints: [current, dramaticallyCheaper], body: {}, history: [session], session, now: new Date(AT + 60_000),
+  });
+  assert.equal(canSwitch[0].tag, 'super-cheap');
+});
+
+test('page telemetry parser extracts cacheHitRate and filters moderated/provisional endpoints with fallback', () => {
+  const rscObj = JSON.stringify({
+    endpoints: [
+      { id: 'ep-1', provider_slug: 'cohere/fp8', moderation_required: true, is_provisional: false, is_deranked: false, can_abort: true },
+      { id: 'ep-2', provider_slug: 'deepinfra/fp8', moderation_required: false, is_provisional: false, is_deranked: false, can_abort: true },
+      { id: 'ep-3', provider_slug: 'siliconflow/fp8', moderation_required: false, is_provisional: true, is_deranked: false, can_abort: false },
+    ],
+    pricingStats: {
+      weightedCacheHitRate: 0.94,
+      weightedInputPrice: 0.01,
+      weightedOutputPrice: 0.30,
+      providerSummaries: [
+        { endpointId: 'ep-1', cacheHitRate: 0.85, effectiveInputPrice: 0.009, effectiveOutputPrice: 0.27, totalTokens: 1e11 },
+        { endpointId: 'ep-2', cacheHitRate: 0.97, effectiveInputPrice: 0.005, effectiveOutputPrice: 0.29, totalTokens: 5e11 },
+        { endpointId: 'ep-3', cacheHitRate: 0.92, effectiveInputPrice: 0.014, effectiveOutputPrice: 0.60, totalTokens: 1e9 },
+      ],
+    },
+  });
+  const html = `<script>self.__next_f.push([1,${JSON.stringify(rscObj)}])</script>`;
+  const telemetry = parsePageTelemetry(html);
+  assert.equal(telemetry.byTag.size, 3);
+  assert.equal(telemetry.byTag.get('cohere/fp8').moderationRequired, true);
+  assert.equal(telemetry.byTag.get('deepinfra/fp8').cacheHitRate, 0.97);
+  assert.equal(parsePageTelemetry('<html>broken</html>'), null);
+
+  const raw = [
+    endpoint('cohere/fp8', 0.045, 0.27, 0.0025),
+    endpoint('deepinfra/fp8', 0.098, 0.294, 0.0029),
+    endpoint('siliconflow/fp8', 0.075, 0.30, 0.0015),
+  ];
+  const enriched = attachTelemetry(raw, telemetry);
+  const history = [{ endpoint: 'other', input: 100_000, cached: 95_000, writes: 0, output: 1_000, reasoning: 0 }];
+
+  // With platform cache hit rate in auto mode and MOD/PROV filtering disabled:
+  // deepinfra (97% hit) beats cohere (85% hit) despite higher list price!
+  const rankedAuto = rankEndpoints({ endpoints: enriched, body: {}, history, options: { cacheMode: 'auto' } });
+  assert.equal(rankedAuto[0].tag, 'deepinfra/fp8');
+
+  // With excludeModerated + excludeProvisional enabled, only deepinfra survives
+  const filtered = rankEndpoints({
+    endpoints: enriched, body: {}, history,
+    options: { excludeModerated: true, excludeProvisional: true },
+  });
+  assert.deepEqual(filtered.map(r => r.tag), ['deepinfra/fp8']);
+});
+
+test('pre-launch UI renders capability comparison and applies interactive toggles and endpoint pin', async () => {
+  const endpoints = [
+    endpoint('tenstorrent/fp8', 0.05, 0.25, 0.002, {
+      context_length: 1_048_576, supported_parameters: ['tools'], supports_tool_choice: { required: false }, uptime_last_1d: 100,
+    }),
+    endpoint('deepinfra/fp8', 0.098, 0.294, 0.0029, {
+      context_length: 1_048_576, supported_parameters: ['tools', 'structured_outputs'], supports_tool_choice: { required: true },
+      uptime_last_1d: 100, telemetry: { cacheHitRate: 0.962, moderationRequired: false, isProvisional: false },
+    }),
+  ];
+  const preview = renderDashboard({
+    model: MODEL, endpoints, telemetryLoaded: true, history: [],
+    options: { capabilities: 'full', minContextLength: 272_000 },
+  });
+  assert.match(preview.text, /不同能力档位的最便宜端点对比/);
+  assert.match(preview.text, /tenstorrent\/fp8/);
+  assert.match(preview.text, /deepinfra\/fp8/);
+  assert.match(preview.text, /96\.2%/);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let written = '';
+  output.on('data', chunk => { written += chunk.toString(); });
+  // Toggle capabilities full -> standard -> request, pin #1 (tenstorrent/fp8), then press Enter to launch
+  input.end('a\na\n1\n\n');
+  const result = await runPrelaunchUi({
+    model: MODEL, endpoints, telemetryLoaded: true, history: [],
+    initialOptions: { capabilities: 'full', minContextLength: 272_000 },
+    input, output,
+  });
+  assert.equal(result.cancelled, false);
+  assert.equal(result.options.capabilities, 'request');
+  assert.deepEqual(result.options.only, ['tenstorrent/fp8']);
+  assert.match(written, /已锁定端点: tenstorrent\/fp8/);
 });

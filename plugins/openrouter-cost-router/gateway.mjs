@@ -2,9 +2,11 @@ import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { endpointModel, pinnedProvider, rankEndpoints, responseUsage, RoutingError } from './routing.mjs';
+import { attachTelemetry, fetchPageTelemetry } from './telemetry.mjs';
 
 const UPSTREAM = 'https://openrouter.ai/api/v1/';
 const PRICING_TTL_MS = 60_000;
+const TELEMETRY_TTL_MS = 5 * 60_000;
 const OMIT_HEADERS = [
   'connection', 'content-encoding', 'content-length', 'keep-alive', 'proxy-authenticate',
   'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -83,27 +85,55 @@ async function unavailable(response) {
   return /\bno (?:endpoints?|allowed providers are available)\b/i.test(error?.error?.message ?? '');
 }
 
-export function createGateway({ apiKey, history, options = {}, fetcher = fetch, clock = Date.now }) {
+export async function fetchModelEndpoints({ apiKey, model, fetcher = fetch, timeoutMs = 12_000 }) {
+  const path = model.split('/').map(encodeURIComponent).join('/');
+  const response = await fetcher(new URL(`models/${path}/endpoints`, UPSTREAM), {
+    headers: { authorization: `Bearer ${apiKey}` }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    const status = response.status === 404 ? 422 : 502;
+    throw new RoutingError(`OpenRouter could not return endpoint prices for ${model} (HTTP ${response.status}).`, status);
+  }
+  const data = (await response.json()).data;
+  if (!Array.isArray(data?.endpoints)) throw new RoutingError('OpenRouter returned an invalid endpoint catalog.', 502);
+  return data.endpoints.filter(endpoint => endpoint && typeof endpoint.tag === 'string');
+}
+
+export function createGateway({ apiKey, history, options = {}, fetcher = fetch, telemetryFetcher, clock = Date.now }) {
   const pricingCache = new Map();
+  const telemetryCache = new Map();
+  const resolveTelemetry = telemetryFetcher === undefined
+    ? (fetcher === fetch && options.useTelemetry !== false ? fetchPageTelemetry : null)
+    : telemetryFetcher;
   let lastDecision = null;
+
+  async function telemetryFor(model) {
+    if (!resolveTelemetry || options.useTelemetry === false) return null;
+    const now = clock();
+    const existing = telemetryCache.get(model);
+    if (existing && existing.expires > now) return existing.promise;
+    const promise = Promise.resolve().then(() => resolveTelemetry(model, { fetcher })).catch(() => null);
+    const entry = { expires: now + TELEMETRY_TTL_MS, promise };
+    telemetryCache.set(model, entry);
+    const result = await promise;
+    if (!result && telemetryCache.get(model) === entry) {
+      // Back off briefly before retrying a failed or changed page parse.
+      entry.expires = now + PRICING_TTL_MS;
+    }
+    return result;
+  }
 
   async function endpointsFor(model) {
     const now = clock();
     const existing = pricingCache.get(model);
     if (existing && existing.expires > now) return existing.promise;
-    const path = model.split('/').map(encodeURIComponent).join('/');
     const promise = (async () => {
-      const response = await fetcher(new URL(`models/${path}/endpoints`, UPSTREAM), {
-        headers: { authorization: `Bearer ${apiKey}` }, redirect: 'error', signal: AbortSignal.timeout(12_000),
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        const status = response.status === 404 ? 422 : 502;
-        throw new RoutingError(`OpenRouter could not return endpoint prices for ${model} (HTTP ${response.status}).`, status);
-      }
-      const data = (await response.json()).data;
-      if (!Array.isArray(data?.endpoints)) throw new RoutingError('OpenRouter returned an invalid endpoint catalog.', 502);
-      return data.endpoints.filter(endpoint => endpoint && typeof endpoint.tag === 'string');
+      const [endpoints, telemetry] = await Promise.all([
+        fetchModelEndpoints({ apiKey, model, fetcher }),
+        telemetryFor(model),
+      ]);
+      return attachTelemetry(endpoints, telemetry);
     })();
     const entry = { expires: now + PRICING_TTL_MS, promise };
     pricingCache.set(model, entry);
@@ -134,7 +164,9 @@ export function createGateway({ apiKey, history, options = {}, fetcher = fetch, 
     const ranked = rankEndpoints({ endpoints, body, history: recent, session: history.session(model, sessionId),
       continuation, options, now: new Date(now) });
     if (!ranked.length) {
-      throw new RoutingError(`No priced endpoint for ${model} satisfies the request and routing limits. A published non-4-bit quantization is required.`);
+      throw new RoutingError(
+        `No priced endpoint for ${model} satisfies the request and routing limits (quantization, context length, capabilities, and price caps).`,
+      );
     }
 
     const maximum = ranked[0].estimatedUsd * (options.fallbackRatio ?? 1);

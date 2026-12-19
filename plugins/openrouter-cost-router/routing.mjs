@@ -1,7 +1,15 @@
 const PER_MILLION = 1_000_000;
 // OpenRouter's session affinity window is a routing heuristic, not a cache TTL.
 const SESSION_AFFINITY_MS = 60 * 60_000;
-const NON_4BIT_FORMATS = ['fp6', 'int8', 'fp8', 'mxfp8', 'fp16', 'bf16', 'fp32'];
+export const DEFAULT_MIN_CONTEXT_LENGTH = 272_000;
+export const HIGH_PRECISION_FORMATS = ['fp8', 'mxfp8', 'fp16', 'bf16', 'fp32'];
+export const DEFAULT_TRUSTED_UNKNOWN = [
+  'deepseek', 'google-vertex', 'google-ai-studio', 'amazon-bedrock', 'azure',
+  'cloudflare', 'alibaba', 'baidu', 'openai', 'anthropic', 'mistral', 'cohere',
+  'nvidia', 'digitalocean', 'fireworks', 'together', 'deepinfra', 'baseten',
+  'coreweave', 'anyscale', 'modal', 'groq', 'cerebras', 'sambanova',
+];
+export const CAPABILITY_MODES = ['full', 'standard', 'request'];
 const PRICE_FIELDS = [
   'prompt', 'completion', 'input_cache_read', 'input_cache_write', 'internal_reasoning', 'request', 'image',
 ];
@@ -22,7 +30,7 @@ export function endpointModel(body) {
   const model = body?.model;
   if (typeof model !== 'string' || !/^[\w.-]+\/[\w.:-]+$/.test(model)
     || model.startsWith('openrouter/') || Array.isArray(body.models) && body.models.length) {
-    throw new RoutingError('Select a single OpenRouter model by its catalog ID, such as deepseek/deepseek-v4.1-flash-1017.');
+    throw new RoutingError('Select a single OpenRouter model by its catalog ID, such as deepseek/deepseek-v4.1-flash-1214.');
   }
   return model.replace(/(?::(?:floor|nitro|exacto))+$/, '');
 }
@@ -85,17 +93,33 @@ function averageUsage(rows) {
   return totals;
 }
 
-function providerForecasts(samples, tag, ownSamples) {
+function providerForecasts(samples, tag, ownSamples, telemetry, options) {
+  const mode = options.cacheMode ?? 'auto';
+  const platformHit = typeof telemetry?.cacheHitRate === 'number'
+    && telemetry.cacheHitRate >= 0 && telemetry.cacheHitRate <= 1
+    ? telemetry.cacheHitRate : null;
   const own = ownSamples && averageUsage(ownSamples);
   return samples.map(sample => {
-    const useRatio = own?.input > 0 && sample.endpoint !== tag;
-    const cached = useRatio ? sample.input * own.cached / own.input : sample.cached;
-    const writes = useRatio ? sample.input * own.writes / own.input : sample.writes;
-    return { ...sample, cached, writes };
+    if (mode === 'platform' && platformHit !== null) {
+      const cached = sample.input * platformHit;
+      const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
+      return { ...sample, cached, writes };
+    }
+    if (own?.input > 0 && sample.endpoint !== tag) {
+      const cached = sample.input * own.cached / own.input;
+      const writes = sample.input * own.writes / own.input;
+      return { ...sample, cached, writes };
+    }
+    if (mode === 'auto' && !own && platformHit !== null && sample.cached > 0) {
+      const cached = sample.input * platformHit;
+      const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
+      return { ...sample, cached, writes };
+    }
+    return sample;
   });
 }
 
-function billableCacheUsage(sample, canCache, cold, writeRate, reusableWrites) {
+function billableCacheUsage(sample, canCache, cold, writeRate, reusableWrites, implicitWarmInput) {
   if (!canCache) return { ...sample, cached: 0, writes: 0 };
   if (cold) {
     const rebuild = writeRate === undefined ? 0 : sample.cached;
@@ -103,15 +127,34 @@ function billableCacheUsage(sample, canCache, cold, writeRate, reusableWrites) {
   }
   // A prefix just written on a read-free turn can be read on the next turn.
   const reused = Math.min(reusableWrites, sample.writes);
-  return { ...sample, cached: sample.cached + reused, writes: sample.writes - reused };
+  if (reused > 0) {
+    return { ...sample, cached: sample.cached + reused, writes: sample.writes - reused };
+  }
+  // Implicit-caching providers report cached=0 and writes=0 on Turn 1 even after
+  // warming the prefix; keep that prefix warm for Turn 2 on the same endpoint.
+  if (implicitWarmInput > 0 && sample.cached === 0 && sample.writes === 0) {
+    return { ...sample, cached: Math.min(implicitWarmInput, sample.input), writes: 0 };
+  }
+  return sample;
 }
 
-function providerMatches(rule, tag) {
+export function providerMatches(rule, tag) {
   return typeof rule === 'string' && (tag === rule || tag.startsWith(`${rule}/`));
 }
 
 function allowedQuantizations(provider) {
-  return NON_4BIT_FORMATS.filter(format => provider?.quantizations == null || provider.quantizations.includes(format));
+  return HIGH_PRECISION_FORMATS.filter(format => provider?.quantizations == null || provider.quantizations.includes(format));
+}
+
+function effectiveQuantization(endpoint, provider, options) {
+  const formats = allowedQuantizations(provider);
+  if (formats.includes(endpoint.quantization)) return endpoint.quantization;
+  const allowTrustedUnknown = options.allowTrustedUnknown !== false
+    && (provider?.quantizations == null || provider.quantizations.includes('unknown'));
+  if (!allowTrustedUnknown) return null;
+  if (endpoint.quantization !== 'unknown' && endpoint.quantization != null) return null;
+  const trusted = options.trustedUnknown ?? DEFAULT_TRUSTED_UNKNOWN;
+  return trusted.some(rule => providerMatches(rule, endpoint.tag)) ? 'unknown' : null;
 }
 
 function timeMatches(override, now) {
@@ -125,7 +168,7 @@ function timeMatches(override, now) {
   return start < end ? clock >= start && clock < end : clock >= start || clock < end;
 }
 
-function quote(endpoint, usage, now) {
+export function quoteEndpoint(endpoint, usage, now = new Date()) {
   const pricing = endpoint.pricing;
   if (!pricing || rate(pricing.prompt) === undefined || rate(pricing.completion) === undefined) {
     return null;
@@ -187,15 +230,54 @@ function inputRequirements(body) {
     if (item.type === 'input_audio') modalities.add('audio');
     if (Array.isArray(item.content)) pending.push(...item.content);
   }
-  return { modalities, images, cacheBreakpoint, tools: body.tools?.some?.(tool => tool?.type === 'function') };
+  const formatType = body.text?.format?.type ?? body.response_format?.type;
+  const structuredOutputs = Boolean(formatType && formatType !== 'text');
+  const requiredToolChoice = body.tool_choice === 'required';
+  return {
+    modalities, images, cacheBreakpoint,
+    tools: body.tools?.some?.(tool => tool?.type === 'function'),
+    structuredOutputs,
+    requiredToolChoice,
+  };
 }
 
-function servesRequest(endpoint, body, requirements) {
+export function endpointCapabilities(endpoint) {
+  const parameters = endpoint.supported_parameters;
+  const tools = !Array.isArray(parameters) || parameters.includes('tools');
+  const structuredOutputs = !Array.isArray(parameters)
+    || parameters.includes('structured_outputs')
+    || parameters.includes('response_format');
+  const requiredToolChoice = endpoint.supports_tool_choice?.required !== false;
+  return { tools, structuredOutputs, requiredToolChoice };
+}
+
+function servesRequest(endpoint, body, requirements, options) {
   const advertisedInputs = endpoint.input_modalities ?? endpoint.architecture?.input_modalities;
   if (Array.isArray(advertisedInputs)
     && [...requirements.modalities].some(modality => !advertisedInputs.includes(modality))) return false;
+
+  const minContext = options.minContextLength ?? DEFAULT_MIN_CONTEXT_LENGTH;
+  if (minContext > 0 && endpoint.context_length > 0 && endpoint.context_length < minContext) {
+    return false;
+  }
+
+  const caps = endpointCapabilities(endpoint);
   const parameters = endpoint.supported_parameters;
-  if (requirements.tools && Array.isArray(parameters) && !parameters.includes('tools')) return false;
+  if (requirements.tools && !caps.tools) return false;
+  if (requirements.structuredOutputs && !caps.structuredOutputs) return false;
+  if (requirements.requiredToolChoice && !caps.requiredToolChoice) return false;
+
+  const capMode = options.capabilities ?? 'request';
+  if (capMode === 'standard' || capMode === 'full') {
+    if (!caps.tools) return false;
+    if (Array.isArray(parameters) && !parameters.includes('structured_outputs')) return false;
+  }
+  if (capMode === 'full' && !caps.requiredToolChoice) return false;
+
+  if (options.excludeModerated && endpoint.telemetry?.moderationRequired) return false;
+  if (options.excludeProvisional && endpoint.telemetry?.isProvisional) return false;
+  if (options.excludeDeranked !== false && endpoint.telemetry?.isDeranked) return false;
+
   if (endpoint.max_completion_tokens > 0 && body.max_output_tokens > endpoint.max_completion_tokens) {
     return false;
   }
@@ -205,6 +287,7 @@ function servesRequest(endpoint, body, requirements) {
   if (requested === 'flex') return tier === 'flex';
   if (requested === 'fast' || requested === 'priority') return tier === 'priority';
   if (requested === 'ultrafast') return tier === 'ultrafast';
+  if (options.excludeFlex && tier === 'flex') return false;
   return true;
 }
 
@@ -226,9 +309,27 @@ function withinCacheCeiling(endpoint, priced, endpoints, usage, now, ceiling) {
     const siblings = endpoints.filter(candidate => candidate.tag === standardTag
       && (!candidate.service_tier || ['default', 'standard'].includes(candidate.service_tier)));
     if (!siblings.length) return false;
-    for (const sibling of siblings) checks.push(quote(sibling, usage, now)?.highestCacheRead);
+    for (const sibling of siblings) checks.push(quoteEndpoint(sibling, usage, now)?.highestCacheRead);
   }
   return checks.every(value => value !== undefined && value * PER_MILLION <= ceiling + 1e-12);
+}
+
+function endpointUptime(endpoint) {
+  if (typeof endpoint.uptime_last_1d === 'number' && Number.isFinite(endpoint.uptime_last_1d)) {
+    return endpoint.uptime_last_1d;
+  }
+  if (typeof endpoint.uptime_last_30m === 'number' && Number.isFinite(endpoint.uptime_last_30m)) {
+    return endpoint.uptime_last_30m;
+  }
+  return null;
+}
+
+function endpointThroughput(endpoint) {
+  const apiP50 = endpoint.throughput_last_30m?.p50;
+  if (typeof apiP50 === 'number' && Number.isFinite(apiP50)) return apiP50;
+  const pageP50 = endpoint.telemetry?.p50Throughput;
+  if (typeof pageP50 === 'number' && Number.isFinite(pageP50)) return pageP50;
+  return null;
 }
 
 export function rankEndpoints({ endpoints, body, history, session, continuation, options = {}, now = new Date() }) {
@@ -237,18 +338,24 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
   const requirements = inputRequirements(body);
   const provider = body.provider ?? {};
   const excluded = [...(provider.ignore ?? []), ...(options.ignore ?? [])];
-  const allowed = provider.only ?? [];
+  const allowed = provider.only?.length ? provider.only : (options.only ?? []);
   const fixedOrder = provider.allow_fallbacks === false ? provider.order ?? [] : [];
   const previous = continuation ?? session;
   const active = previous && now.getTime() - previous.recordedAt < SESSION_AFFINITY_MS;
   const candidates = [];
 
-  const formats = allowedQuantizations(provider);
-  const available = endpoints.filter(endpoint => (endpoint.status == null || endpoint.status === 0)
-    && formats.includes(endpoint.quantization));
-  const groups = Map.groupBy(available, endpoint => `${endpoint.tag}/${endpoint.quantization}`);
+  const available = [];
+  for (const endpoint of endpoints) {
+    if (endpoint.status != null && endpoint.status !== 0) continue;
+    const quantization = effectiveQuantization(endpoint, provider, options);
+    if (!quantization) continue;
+    available.push({ endpoint, quantization });
+  }
+
+  const groups = Map.groupBy(available, item => `${item.endpoint.tag}/${item.quantization}`);
   for (const variants of groups.values()) {
-    const { tag, quantization } = variants[0];
+    const { endpoint: first, quantization } = variants[0];
+    const tag = first.tag;
     if (!tag || excluded.some(rule => providerMatches(rule, tag))) continue;
     if (allowed.length && !allowed.some(rule => providerMatches(rule, tag))) continue;
     if (fixedOrder.length && !fixedOrder.some(rule => providerMatches(rule, tag))) continue;
@@ -258,21 +365,28 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
     const cold = previous && !(active && sameEndpoint);
     const reusableWrites = active && sameEndpoint && previous.cached === 0 ? previous.writes : 0;
     const ownSamples = samplesByEndpoint.get(tag) ?? (sameEndpoint ? [previous] : undefined);
-    const forecasts = providerForecasts(samples, tag, ownSamples);
     // Rows sharing both tag and precision cannot be pinned separately.
-    const pricedVariants = variants.map(endpoint => {
-      if (!servesRequest(endpoint, body, requirements)) return null;
+    const pricedVariants = variants.map(({ endpoint }) => {
+      if (!servesRequest(endpoint, body, requirements, options)) return null;
       const canCache = endpoint.supports_implicit_caching !== false || requirements.cacheBreakpoint;
+      const implicitWarmInput = active && sameEndpoint && previous.cached === 0 && previous.writes === 0
+        && canCache && endpoint.supports_implicit_caching !== false
+        ? previous.input : 0;
+      const forecasts = providerForecasts(samples, tag, ownSamples, endpoint.telemetry, options);
       const billable = [];
       let totalUsd = 0;
       let totalCacheRate = 0;
+      let sampleRates = null;
       // A tariff can change at a prompt-length threshold. Price the individual
       // requests before averaging, so short and long prompts pay their own rates.
       for (const sample of forecasts) {
-        const priced = quote(endpoint, sample, now);
+        const priced = quoteEndpoint(endpoint, sample, now);
         if (!priced || !withinRequestedBudget(priced.rates, provider.max_price)
           || !withinCacheCeiling(endpoint, priced, endpoints, sample, now, options.maxCacheRead)) return null;
-        const usage = billableCacheUsage(sample, canCache, cold, priced.rates.input_cache_write, reusableWrites);
+        if (!sampleRates) sampleRates = priced.rates;
+        const usage = billableCacheUsage(
+          sample, canCache, cold, priced.rates.input_cache_write, reusableWrites, implicitWarmInput,
+        );
         billable.push(usage);
         totalUsd += estimatedCost(priced.rates, usage, requirements.images);
         totalCacheRate += priced.rates.input_cache_read ?? priced.rates.prompt;
@@ -281,6 +395,18 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
         tag, quantization, tier: endpoint.service_tier ?? null, forecast: averageUsage(billable),
         cacheReadPerMillion: totalCacheRate / billable.length * PER_MILLION,
         estimatedUsd: totalUsd / billable.length,
+        uptime1d: endpointUptime(endpoint),
+        throughputP50: endpointThroughput(endpoint),
+        contextLength: endpoint.context_length ?? null,
+        capabilities: endpointCapabilities(endpoint),
+        pricingPerMillion: {
+          prompt: sampleRates.prompt * PER_MILLION,
+          completion: sampleRates.completion * PER_MILLION,
+          cacheRead: (sampleRates.input_cache_read ?? sampleRates.prompt) * PER_MILLION,
+          cacheWrite: sampleRates.input_cache_write == null ? null : sampleRates.input_cache_write * PER_MILLION,
+          hasOverrides: Array.isArray(endpoint.pricing?.overrides) && endpoint.pricing.overrides.length > 0,
+        },
+        telemetry: endpoint.telemetry ?? null,
       };
     });
     if (pricedVariants.some(candidate => candidate === null)) continue;
@@ -291,6 +417,8 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
 
   candidates.sort((a, b) => a.estimatedUsd - b.estimatedUsd
     || a.cacheReadPerMillion - b.cacheReadPerMillion
+    || (b.uptime1d ?? 100) - (a.uptime1d ?? 100)
+    || (b.throughputP50 ?? 0) - (a.throughputP50 ?? 0)
     || a.tag.localeCompare(b.tag));
   return candidates;
 }
@@ -299,7 +427,13 @@ export function pinnedProvider(original, selectedTag, endpoints, quantization) {
   const siblings = endpoints.map(endpoint => endpoint.tag).filter(
     tag => tag && tag !== selectedTag && providerMatches(selectedTag, tag),
   );
-  const formats = allowedQuantizations(original).filter(format => quantization === undefined || quantization === format);
+  let formats;
+  if (quantization === 'unknown') {
+    formats = original?.quantizations == null || original.quantizations.includes('unknown')
+      ? ['unknown'] : [];
+  } else {
+    formats = allowedQuantizations(original).filter(format => quantization === undefined || quantization === format);
+  }
   if (!formats.length) throw new RoutingError('No permitted endpoint quantization matches this request.');
   const selection = {
     ...original,
