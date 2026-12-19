@@ -588,13 +588,23 @@ test('pre-launch UI renders capability comparison and applies interactive toggle
   });
   assert.equal(result.cancelled, false);
   assert.equal(result.options.capabilities, 'request');
-  assert.deepEqual(result.options.only, ['tenstorrent/fp8']);
+  assert.deepEqual(result.options.only, []);
+  assert.deepEqual(result.options.onlyByModel, { [MODEL]: ['tenstorrent/fp8'] });
   assert.match(written, /已锁定端点: tenstorrent\/fp8/);
+
+  // Scoped pin only applies to the previewed model, not when switching models in Codex
+  const otherModel = rankEndpoints({
+    endpoints: [endpoint('deepinfra/fp8', 0.09, 0.29, 0.003)],
+    body: { model: 'xiaomi/mimo-v2.6-pro', input: 'hi' },
+    history: [],
+    options: result.options,
+  });
+  assert.deepEqual(otherModel.map(r => r.tag), ['deepinfra/fp8']);
 });
 
-test('cold start evaluates future cache hits and a single cold turn does not flip the next session', () => {
+test('cold start evaluates future cache hits with steady-state sample and a single cold turn does not flip the next session', () => {
   const endpoints = [
-    endpoint('fireworks/spot/flex', 0.0375, 0.30, 0.0000, {
+    endpoint('cloudflare', 0.075, 0.30, 0.0001, {
       quantization: 'unknown', context_length: 1_048_576,
       telemetry: { cacheHitRate: 0.96, moderationRequired: false, isProvisional: false },
     }),
@@ -602,25 +612,68 @@ test('cold start evaluates future cache hits and a single cold turn does not fli
       quantization: 'fp8', context_length: 1_048_576,
       telemetry: { cacheHitRate: 0.96, moderationRequired: false, isProvisional: false },
     }),
-    endpoint('cloudflare', 0.075, 0.30, 0.0001, {
-      quantization: 'unknown', context_length: 1_048_576,
+    endpoint('cheap-out-expensive-in', 0.120, 0.20, 0.0040, {
+      quantization: 'fp8', context_length: 1_048_576,
       telemetry: { cacheHitRate: 0.94, moderationRequired: false, isProvisional: false },
     }),
+    // Third-party inference cloud marked unknown is now excluded by mega-cloud-only whitelist
+    endpoint('fireworks/spot/flex', 0.0375, 0.30, 0.0000, {
+      quantization: 'unknown', context_length: 1_048_576,
+    }),
   ];
-  // Cold start (empty history): future cache hit rate beats cheap-input/expensive-cache trap
+  // Cold start (empty history, short "hi"): steady-state 100K/1K sample keeps cloudflare #1
   const cold = rankEndpoints({
-    endpoints, body: { model: MODEL, input: 'a'.repeat(32_000) }, history: [],
-    options: { coldStartCacheRate: 0.95 },
+    endpoints, body: { model: MODEL, input: 'hi' }, history: [],
+    options: { coldStartCacheRate: 0.95, coldStartSample: { input: 100_000, output: 1_000, reasoning: 300 } },
   });
-  assert.equal(cold[0].tag, 'fireworks/spot/flex');
-  assert.ok(cold[0].forecast.cached > 0);
+  assert.equal(cold[0].tag, 'cloudflare');
+  assert.ok(!cold.some(c => c.tag === 'fireworks/spot/flex'));
+  assert.ok(cold[0].forecast.cached > 90_000);
 
-  // After 1 cold Turn-1 sample (51.8% hit), a second new session still keeps fireworks/spot/flex
-  // instead of unfairly flipping to cloudflare due to apples-to-oranges local vs platform hit rate.
-  const firstTurn = [{ endpoint: 'fireworks/spot/flex', input: 8102, cached: 4196, writes: 0, output: 36, reasoning: 24 }];
+  // After 1 cold Turn-1 sample (51.8% hit), a second new session still keeps cloudflare
+  const firstTurn = [{ endpoint: 'cloudflare', input: 8102, cached: 4196, writes: 0, output: 36, reasoning: 24 }];
   const nextSession = rankEndpoints({
     endpoints, body: { model: MODEL, input: 'summary' }, history: firstTurn,
-    options: { coldStartCacheRate: 0.95 },
+    options: { coldStartCacheRate: 0.95, coldStartSample: { input: 100_000, output: 1_000, reasoning: 300 } },
   });
-  assert.equal(nextSession[0].tag, 'fireworks/spot/flex');
+  assert.equal(nextSession[0].tag, 'cloudflare');
+});
+
+test('flex shedding triggers a 15-minute cooldown priced at the standard sibling tier and history.stats summarizes endpoints', async t => {
+  const history = openHistory(':memory:', 'fixture');
+  t.after(() => history.close());
+  const endpoints = [
+    endpoint('deepinfra/fp8/flex', 0.078, 0.235, 0.002, { service_tier: 'flex', context_length: 1_048_576 }),
+    endpoint('deepinfra/fp8', 0.120, 0.360, 0.005, { context_length: 1_048_576 }),
+    endpoint('stepfun/fp8', 0.090, 0.280, 0.0025, { context_length: 1_048_576 }),
+  ];
+  let now = AT;
+  const picked = [];
+  const gateway = createGateway({ apiKey: KEY, history, clock: () => now, fetcher: async (url, init) => {
+    if (url.pathname.endsWith('/endpoints')) return Response.json({ data: { endpoints } });
+    const tag = JSON.parse(init.body).provider.only[0];
+    picked.push(tag);
+    // First call to flex sheds to default tier!
+    const tier = tag === 'deepinfra/fp8/flex' && picked.length === 1 ? 'default' : 'flex';
+    return Response.json(usage(`gen-${picked.length}`, tier));
+  } });
+
+  assert.equal((await gateway(local('/v1/responses', { model: MODEL, input: 'turn 1', prompt_cache_key: 's1' }))).status, 200);
+  assert.equal(picked[0], 'deepinfra/fp8/flex');
+  const statusAfterShed = await (await gateway(local('/status'))).json();
+  assert.equal(statusAfterShed.activeFlexCooldowns.length, 1);
+
+  // New session within 15m prices deepinfra/fp8/flex as standard deepinfra/fp8, so stepfun/fp8 wins!
+  now += 5 * 60_000;
+  assert.equal((await gateway(local('/v1/responses', { model: MODEL, input: 'turn 2', prompt_cache_key: 's2' }))).status, 200);
+  assert.equal(picked[1], 'stepfun/fp8');
+
+  // After 15m cooldown expires, deepinfra/fp8/flex is eligible at flex pricing again
+  now += 15 * 60_000;
+  assert.equal((await gateway(local('/v1/responses', { model: MODEL, input: 'turn 3', prompt_cache_key: 's3' }))).status, 200);
+  assert.equal(picked[2], 'deepinfra/fp8/flex');
+
+  const stats = history.stats(MODEL, now);
+  assert.equal(stats.length, 3);
+  assert.ok(stats.every(row => row.requests === 1 && row.cacheHitRate > 0.9));
 });

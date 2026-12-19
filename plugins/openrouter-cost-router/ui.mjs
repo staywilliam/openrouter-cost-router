@@ -95,9 +95,9 @@ function averageHistory(history) {
   return { count, input, cached, output, hitRate };
 }
 
-function rankDual(endpoints, history, options, now) {
+function rankDual(model, endpoints, history, options, now) {
   const effectiveHistory = history.length ? history : [REFERENCE_SAMPLE];
-  const body = { tools: [{ type: 'function', name: 'preview' }] };
+  const body = { model, tools: [{ type: 'function', name: 'preview' }] };
   const primary = rankEndpoints({ endpoints, body, history: effectiveHistory, options, now });
   const localMap = new Map(
     rankEndpoints({
@@ -125,12 +125,36 @@ function rankDual(endpoints, history, options, now) {
   });
 }
 
-export function renderDashboard({ model, endpoints, telemetryLoaded, history = [], options = {}, now = new Date() }) {
+export function renderLocalStats({ model, stats = [] }) {
+  const lines = [];
+  lines.push(`--- 本机近 30 天实测端点表现 (${model}) ---`);
+  if (!stats.length) {
+    lines.push(' (暂无本机历史记录)');
+    return lines.join('\n');
+  }
+  const header = ` ${padEndDisplay('端点', 28)} | ${padEndDisplay('请求数', 6)} | ${padEndDisplay('均值输入', 8)} | ${padEndDisplay('实测命中率', 10)} | ${padEndDisplay('均值输出', 8)}`;
+  lines.push(header);
+  lines.push(' ' + '-'.repeat(displayWidth(header) - 1));
+  for (const row of stats.slice(0, 10)) {
+    const name = row.endpoint.slice(0, 28).padEnd(28);
+    const reqs = String(row.requests).padStart(6);
+    const avgIn = fmtTokens(row.avgInput).padStart(8);
+    const hit = `${(row.cacheHitRate * 100).toFixed(1)}%`.padStart(10);
+    const avgOut = fmtTokens(row.avgOutput).padStart(8);
+    lines.push(` ${name} | ${reqs} | ${avgIn} | ${hit} | ${avgOut}`);
+  }
+  return lines.join('\n');
+}
+
+export function renderDashboard({
+  model, endpoints, telemetryLoaded, history = [], localStats = [], options = {}, now = new Date(),
+}) {
   const lines = [];
   const minCtx = options.minContextLength ?? DEFAULT_MIN_CONTEXT_LENGTH;
   const capMode = options.capabilities ?? 'full';
   const cacheMode = options.cacheMode ?? 'auto';
   const avg = averageHistory(history);
+  const pinnedForModel = options.onlyByModel?.[model]?.length ? options.onlyByModel[model] : (options.only ?? []);
 
   lines.push('========================================================================================');
   lines.push(` OpenRouter Cost Router 启动前配置 | 模型: ${model}`);
@@ -140,7 +164,7 @@ export function renderDashboard({ model, endpoints, telemetryLoaded, history = [
       ` 本地样本: 最近 ${avg.count} 条 (均值 输入 ${fmtTokens(avg.input)} | 缓存命中 ${(avg.hitRate * 100).toFixed(1)}% | 输出 ${fmtTokens(avg.output)})`,
     );
   } else {
-    lines.push(' 本地样本: 暂无记录 (下方“本地/基准估算”按典型 Codex 单轮 100K 输入 / 95% 缓存 / 1K 输出计算)');
+    lines.push(' 本地样本: 暂无记录 (下方“本地/基准估算”与冷启动选路均按典型 Codex 单轮 100K 输入 / 95% 缓存 / 1K 输出计算)');
   }
   lines.push(
     ` 官网统计: ${telemetryLoaded ? `已加载 (共 ${endpoints.length} 个公开端点，含官网实测缓存命中率/审核/临时状态)` : `未加载 (仅使用官方 API 报价，共 ${endpoints.length} 个端点)`}`,
@@ -149,11 +173,11 @@ export function renderDashboard({ model, endpoints, telemetryLoaded, history = [
   lines.push(' 当前筛选条件:');
   lines.push(`   [a] 能力档位 : ${CAPABILITY_LABELS[capMode] ?? capMode}`);
   lines.push(`   [c] 上下文   : >= ${fmtContext(minCtx)} (${minCtx > 0 ? minCtx.toLocaleString('en-US') : '不限'})`);
-  lines.push(`   [p] 精度策略 : ${options.allowTrustedUnknown !== false ? 'FP8+ 及大厂 unknown (排除4-bit及小厂unknown)' : '仅显式 FP8+ (排除所有unknown及4-bit)'}`);
-  lines.push(`   [m] 避坑过滤 : 排除审核(MOD)=${options.excludeModerated ? '开' : '关'} | 排除临时(PROV)=${options.excludeProvisional ? '开' : '关'} | [f] 排除Flex=${options.excludeFlex ? '开' : '关'}`);
+  lines.push(`   [p] 精度策略 : ${options.allowTrustedUnknown !== false ? 'FP8+ 及原厂/超大云 unknown (排除4-bit及第三方算力商unknown)' : '仅显式 FP8+ (排除所有unknown及4-bit)'}`);
+  lines.push(`   [m] 避坑过滤 : 排除审核(MOD)=开/关 => MOD:${options.excludeModerated ? '排除' : '允许'} | PROV:${options.excludeProvisional ? '排除' : '允许'} | [f] Flex:${options.excludeFlex ? '排除' : '允许(回退自动冷却15m)'}`);
   lines.push(`   [e] 估价模式 : ${CACHE_MODE_LABELS[cacheMode] ?? cacheMode}`);
   lines.push(`   [i] 忽略名单 : ${options.ignore?.length ? options.ignore.join(', ') : '(无)'}`);
-  lines.push(`   [k] 端点锁定 : ${options.only?.length ? options.only.join(', ') : '自动路由 (按估算花费动态选路)'}`);
+  lines.push(`   [k] 端点锁定 : ${pinnedForModel.length ? `${pinnedForModel.join(', ')} (仅对当前模型生效)` : '自动路由 (按估算花费动态选路)'}`);
 
   lines.push('');
   lines.push('--- 不同能力档位的最便宜端点对比 (估算花费单位: $/千轮) ---');
@@ -161,7 +185,9 @@ export function renderDashboard({ model, endpoints, telemetryLoaded, history = [
   lines.push(compareHeader);
   lines.push(' ' + '-'.repeat(displayWidth(compareHeader) - 1));
   for (const mode of CAPABILITY_MODES) {
-    const modeRanked = rankDual(endpoints, history, { ...options, capabilities: mode, only: [] }, now);
+    const modeRanked = rankDual(
+      model, endpoints, history, { ...options, capabilities: mode, only: [], onlyByModel: {} }, now,
+    );
     const best = modeRanked[0];
     const label = padEndDisplay(CAPABILITY_SHORT[mode] ?? mode, 14);
     const marker = mode === capMode ? '*' : ' ';
@@ -179,7 +205,7 @@ export function renderDashboard({ model, endpoints, telemetryLoaded, history = [
     lines.push(`${marker}${label} | ${name} | ${price} | ${localCost} | ${platCol} | ${up} | ${endpointFlags(best)}`);
   }
 
-  const ranked = rankDual(endpoints, history, options, now);
+  const ranked = rankDual(model, endpoints, history, options, now);
   lines.push('');
   lines.push(`--- 当前筛选条件 Top ${Math.min(8, ranked.length)} 候选端点 (共 ${ranked.length} 个符合条件) ---`);
   if (!ranked.length) {
@@ -201,6 +227,11 @@ export function renderDashboard({ model, endpoints, telemetryLoaded, history = [
     });
   }
 
+  if (localStats.length) {
+    lines.push('');
+    lines.push(renderLocalStats({ model, stats: localStats }));
+  }
+
   lines.push('');
   lines.push(' 操作: [Enter/s] 启动 Codex | [1-8] 锁定对应端点 | [k] 恢复自动 | [a] 能力 | [c] 上下文 | [p] 精度 | [m] 审核/临时 | [f] Flex | [e] 估价 | [i 名单] 忽略 | [r] 刷新 | [q] 退出');
   return { text: lines.join('\n'), ranked };
@@ -212,7 +243,7 @@ function nextInCycle(list, current) {
 }
 
 export async function runPrelaunchUi({
-  model, endpoints, telemetryLoaded, history = [], initialOptions = {},
+  model, endpoints, telemetryLoaded, history = [], localStats = [], initialOptions = {},
   reload, input = process.stdin, output = process.stdout, now = () => new Date(),
 }) {
   let currentEndpoints = endpoints;
@@ -227,6 +258,7 @@ export async function runPrelaunchUi({
     cacheMode: 'auto',
     ignore: [],
     only: [],
+    onlyByModel: {},
     ...initialOptions,
   };
 
@@ -241,7 +273,7 @@ export async function runPrelaunchUi({
     while (true) {
       const { text, ranked } = renderDashboard({
         model, endpoints: currentEndpoints, telemetryLoaded: currentTelemetryLoaded,
-        history, options, now: now(),
+        history, localStats, options, now: now(),
       });
       output.write(`\n${text}\n`);
       const rawAnswer = await ask('\n请选择操作 (直接回车启动 Codex): ');
@@ -258,13 +290,19 @@ export async function runPrelaunchUi({
       if (/^[1-8]$/.test(lower)) {
         const picked = ranked[Number(lower) - 1];
         if (picked) {
-          options = { ...options, only: [picked.tag] };
-          output.write(`已锁定端点: ${picked.tag} (${picked.quantization})，按 Enter 立即启动或按 k 恢复自动。\n`);
+          options = {
+            ...options,
+            only: [],
+            onlyByModel: { ...(options.onlyByModel ?? {}), [model]: [picked.tag] },
+          };
+          output.write(`已锁定端点: ${picked.tag} (${picked.quantization}) [仅对 ${model} 生效]，按 Enter 立即启动或按 k 恢复自动。\n`);
         }
         continue;
       }
       if (lower === 'k') {
-        options = { ...options, only: [] };
+        const nextByModel = { ...(options.onlyByModel ?? {}) };
+        delete nextByModel[model];
+        options = { ...options, only: [], onlyByModel: nextByModel };
         continue;
       }
       if (lower === 'a') {

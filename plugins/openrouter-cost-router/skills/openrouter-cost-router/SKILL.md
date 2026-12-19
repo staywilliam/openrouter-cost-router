@@ -5,7 +5,7 @@ description: Launch or troubleshoot the bundled OpenRouter gateway for Codex whe
 
 # OpenRouter Cost Router
 
-Resolve [cli.mjs](../../cli.mjs) relative to this installed skill. The launcher starts the gateway on loopback and launches a new Codex process with a temporary custom provider. In an interactive terminal, use `node /absolute/path/to/cli.mjs codex` to review the pre-launch provider comparison dashboard (default model `deepseek/deepseek-v4.1-flash-1214`, optionally pass `-m <model>` or `--no-ui` to skip the UI). Run `node /absolute/path/to/cli.mjs preview [model]` to print the pricing and cache comparison table without starting Codex. The gateway reads `OPENROUTER_API_KEY` from the environment.
+Resolve [cli.mjs](../../cli.mjs) relative to this installed skill. The launcher starts the gateway on loopback and launches a new Codex process with a temporary custom provider. In an interactive terminal, use `node /absolute/path/to/cli.mjs codex` to review the pre-launch provider comparison dashboard (default model `deepseek/deepseek-v4.1-flash-1214`, optionally pass `-m <model>` or `--no-ui` to skip the UI). Run `node /absolute/path/to/cli.mjs preview [model]` for a live price/cache comparison or `node /absolute/path/to/cli.mjs stats [model]` for 30-day local endpoint stats. The gateway reads `OPENROUTER_API_KEY` from the environment.
 
 For a separately running Codex client, start `node /absolute/path/to/cli.mjs serve 17863`. Set the custom provider's `base_url` to `http://127.0.0.1:17863/v1` and its `model_catalog_url` to `http://127.0.0.1:17863/v1/models`. Use `wire_api = "responses"`, `env_key = "OPENROUTER_API_KEY"`, and `supports_websockets = false`.
 

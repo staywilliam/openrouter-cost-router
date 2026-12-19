@@ -7,6 +7,7 @@ import { attachTelemetry, fetchPageTelemetry } from './telemetry.mjs';
 const UPSTREAM = 'https://openrouter.ai/api/v1/';
 const PRICING_TTL_MS = 60_000;
 const TELEMETRY_TTL_MS = 5 * 60_000;
+const FLEX_SHED_TTL_MS = 15 * 60_000;
 const OMIT_HEADERS = [
   'connection', 'content-encoding', 'content-length', 'keep-alive', 'proxy-authenticate',
   'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -103,10 +104,24 @@ export async function fetchModelEndpoints({ apiKey, model, fetcher = fetch, time
 export function createGateway({ apiKey, history, options = {}, fetcher = fetch, telemetryFetcher, clock = Date.now }) {
   const pricingCache = new Map();
   const telemetryCache = new Map();
+  const flexShedUntil = new Map();
   const resolveTelemetry = telemetryFetcher === undefined
     ? (fetcher === fetch && options.useTelemetry !== false ? fetchPageTelemetry : null)
     : telemetryFetcher;
   let lastDecision = null;
+
+  function activeShedFlex(model, now) {
+    const shed = new Set();
+    const prefix = `${model}::`;
+    for (const [key, expires] of flexShedUntil.entries()) {
+      if (expires <= now) {
+        flexShedUntil.delete(key);
+        continue;
+      }
+      if (key.startsWith(prefix)) shed.add(key.slice(prefix.length));
+    }
+    return shed;
+  }
 
   async function telemetryFor(model) {
     if (!resolveTelemetry || options.useTelemetry === false) return null;
@@ -161,8 +176,11 @@ export function createGateway({ apiKey, history, options = {}, fetcher = fetch, 
       throw new RoutingError('This continuation has no known endpoint in the router history. Start a new Codex session or replay the input.');
     }
     const recent = history.recent(model, options.window ?? 40, now);
-    const ranked = rankEndpoints({ endpoints, body, history: recent, session: history.session(model, sessionId),
-      continuation, options, now: new Date(now) });
+    const shedFlexTags = activeShedFlex(model, now);
+    const ranked = rankEndpoints({
+      endpoints, body, history: recent, session: history.session(model, sessionId),
+      continuation, options: { ...options, shedFlexTags }, now: new Date(now),
+    });
     if (!ranked.length) {
       throw new RoutingError(
         `No priced endpoint for ${model} satisfies the request and routing limits (quantization, context length, capabilities, and price caps).`,
@@ -193,6 +211,10 @@ export function createGateway({ apiKey, history, options = {}, fetcher = fetch, 
         continue;
       }
       return observedResponse(upstream, response => {
+        if (winner.tier === 'flex' && ['default', 'standard'].includes(response.service_tier)) {
+          flexShedUntil.set(`${model}::${winner.tag}`, clock() + FLEX_SHED_TTL_MS);
+          decision.flexShedDetected = true;
+        }
         const usage = responseUsage(response);
         if (!usage) return;
         decision.billedTier = response.service_tier ?? null;
@@ -217,7 +239,15 @@ export function createGateway({ apiKey, history, options = {}, fetcher = fetch, 
       return errorResponse(401, 'Send the same OpenRouter API key configured for this local router.');
     }
     try {
-      if (url.pathname === '/status' && request.method === 'GET') return Response.json({ lastDecision });
+      if (url.pathname === '/status' && request.method === 'GET') {
+        const now = clock();
+        const activeFlexCooldowns = [];
+        for (const [key, expires] of flexShedUntil.entries()) {
+          if (expires > now) activeFlexCooldowns.push({ key, remainingMs: expires - now });
+          else flexShedUntil.delete(key);
+        }
+        return Response.json({ lastDecision, activeFlexCooldowns });
+      }
       if (url.pathname === '/v1/models' && request.method === 'GET') {
         const target = new URL('models', UPSTREAM);
         target.search = url.search;

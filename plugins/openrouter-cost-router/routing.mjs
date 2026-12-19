@@ -5,11 +5,12 @@ const TELEMETRY_PRIOR_SAMPLES = 5;
 export const DEFAULT_MIN_CONTEXT_LENGTH = 272_000;
 export const HIGH_PRECISION_FORMATS = ['fp8', 'mxfp8', 'fp16', 'bf16', 'fp32'];
 export const DEFAULT_TRUSTED_UNKNOWN = [
-  'deepseek', 'google-vertex', 'google-ai-studio', 'amazon-bedrock', 'azure',
-  'cloudflare', 'alibaba', 'baidu', 'openai', 'anthropic', 'mistral', 'cohere',
-  'nvidia', 'digitalocean', 'fireworks', 'together', 'deepinfra', 'baseten',
-  'coreweave', 'anyscale', 'modal', 'groq', 'cerebras', 'sambanova',
-  'meta', 'xiaomi', 'tencent', 'z-ai', 'minimax', 'moonshotai', 'x-ai', 'upstage',
+  // Mega cloud platforms
+  'google-vertex', 'google-ai-studio', 'amazon-bedrock', 'azure',
+  'cloudflare', 'alibaba', 'baidu', 'nvidia',
+  // First-party model authors
+  'deepseek', 'openai', 'anthropic', 'meta', 'mistral', 'cohere',
+  'x-ai', 'xiaomi', 'tencent', 'z-ai', 'minimax', 'moonshotai', 'upstage',
 ];
 export const CAPABILITY_MODES = ['full', 'standard', 'request'];
 const PRICE_FIELDS = [
@@ -75,14 +76,26 @@ export function responseUsage(response) {
   };
 }
 
-function usageSamples(history, body) {
+function usageSamples(history, body, options) {
   const outputLimit = tokenCount(body.max_output_tokens) ?? Infinity;
   if (history.length) return history.map(row => {
     const output = Math.min(row.output, outputLimit);
     return { ...row, output, reasoning: Math.min(row.reasoning, output) };
   });
   const characters = JSON.stringify([body.input, body.instructions, body.tools]).length;
-  return [{ input: Math.max(1, Math.ceil(characters / 4)), cached: 0, writes: 0,
+  const estimatedInput = Math.max(1, Math.ceil(characters / 4));
+  const coldSample = options?.coldStartSample;
+  if (coldSample && coldSample.input > 0 && coldSample.output > 0) {
+    const output = Math.min(coldSample.output, outputLimit);
+    return [{
+      input: Math.max(estimatedInput, coldSample.input),
+      cached: 0,
+      writes: 0,
+      output,
+      reasoning: Math.min(coldSample.reasoning ?? 0, output),
+    }];
+  }
+  return [{ input: estimatedInput, cached: 0, writes: 0,
     output: Math.min(512, outputLimit), reasoning: 0 }];
 }
 
@@ -356,14 +369,33 @@ function endpointThroughput(endpoint) {
   return null;
 }
 
+function effectiveQuote(endpoint, endpoints, usage, now, shedFlexTags) {
+  if (endpoint.service_tier === 'flex' && shedFlexTags?.has(endpoint.tag)) {
+    const standardTag = endpoint.tag.replace(/\/flex$/, '');
+    const siblings = endpoints.filter(candidate => candidate.tag === standardTag
+      && (!candidate.service_tier || ['default', 'standard'].includes(candidate.service_tier)));
+    if (!siblings.length) return null;
+    const quotes = siblings.map(sibling => quoteEndpoint(sibling, usage, now)).filter(Boolean);
+    if (!quotes.length) return null;
+    return quotes.reduce((highest, current) => (
+      current.rates.prompt > highest.rates.prompt ? current : highest
+    ));
+  }
+  return quoteEndpoint(endpoint, usage, now);
+}
+
 export function rankEndpoints({ endpoints, body, history, session, continuation, options = {}, now = new Date() }) {
-  const samples = usageSamples(history, body);
+  const samples = usageSamples(history, body, options);
   const samplesByEndpoint = Map.groupBy(history, sample => sample.endpoint);
   const requirements = inputRequirements(body);
   const provider = body.provider ?? {};
   const excluded = [...(provider.ignore ?? []), ...(options.ignore ?? [])];
-  const allowed = provider.only?.length ? provider.only : (options.only ?? []);
+  const modelKey = typeof body?.model === 'string' ? body.model.replace(/(?::(?:floor|nitro|exacto))+$/, '') : null;
+  const scopedOnly = modelKey && options.onlyByModel?.[modelKey]?.length ? options.onlyByModel[modelKey] : null;
+  const allowed = provider.only?.length ? provider.only : (scopedOnly ?? options.only ?? []);
   const fixedOrder = provider.allow_fallbacks === false ? provider.order ?? [] : [];
+  const shedFlexTags = options.shedFlexTags instanceof Set ? options.shedFlexTags
+    : (Array.isArray(options.shedFlexTags) ? new Set(options.shedFlexTags) : null);
   const previous = continuation ?? session;
   const active = previous && now.getTime() - previous.recordedAt < SESSION_AFFINITY_MS;
   const candidates = [];
@@ -404,7 +436,7 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
       // A tariff can change at a prompt-length threshold. Price the individual
       // requests before averaging, so short and long prompts pay their own rates.
       for (const sample of forecasts) {
-        const priced = quoteEndpoint(endpoint, sample, now);
+        const priced = effectiveQuote(endpoint, endpoints, sample, now, shedFlexTags);
         if (!priced || !withinRequestedBudget(priced.rates, provider.max_price)
           || !withinCacheCeiling(endpoint, priced, endpoints, sample, now, options.maxCacheRead)) return null;
         if (!sampleRates) sampleRates = priced.rates;

@@ -20,7 +20,12 @@ node /home/orangepi/code/openrouter-cost-router/plugins/openrouter-cost-router/c
 
 - 对比 **不同能力档位**（完整能力 `tools+struct+req_tool` / 工具+结构化 / 宽松按请求校验）下最便宜的端点；
 - 同时展示各端点的 **标价（入/出/缓存读 $/M）**、**按本地最近请求 cache 情况（或典型 Codex 基准）的估算花费**、以及 **按官网实测缓存命中率的估算花费**；
-- 支持一键调整上下文下限（默认 `272K`）、能力档位、是否允许大厂 `unknown` 精度、排除审核/临时端点/Flex、估价基准、忽略名单，或直接按编号 `1-8` 锁定单个端点，回车即可启动 Codex。
+- 支持一键调整上下文下限（默认 `272K`）、能力档位、是否允许原厂/超大云 `unknown` 精度、排除审核/临时端点/Flex、估价基准、忽略名单，或直接按编号 `1-8` 锁定单个端点（仅对当前预览模型生效，Codex 内 `/model` 切其他模型自动恢复动态路由），回车即可启动 Codex。
+- 同时展示**本机近 30 天实测端点表现**（请求数、均值输入/输出、实测缓存命中率），也可单独运行 `stats` 查看长期表现：
+
+```bash
+node /home/orangepi/code/openrouter-cost-router/plugins/openrouter-cost-router/cli.mjs stats
+```
 
 如不需要交互界面，可传 `--no-ui` 或设置 `OPENROUTER_ROUTER_NO_UI=1`；也可以单独运行 `preview` 仅查看报价与对比表：
 
@@ -39,11 +44,12 @@ node /home/orangepi/code/openrouter-cost-router/plugins/openrouter-cost-router/c
 - **费用估算与缓存命中率**：读取所选模型的端点报价，使用同一 API Key 最近七天经过此网关的该模型请求（默认最近 40 条）。对于本机已有样本的端点优先使用本机实测缓存读写比例；对于尚未调用过的端点，若加载到了 OpenRouter 模型页的官网真实缓存命中率统计（`OPENROUTER_ROUTER_CACHE_MODE=auto`），会用该端点的官网命中率估算有效输入费用；若官网统计不可用则自动静默降级为纯官方 API 报价，不阻断请求。
 - **排序优先级**：预计单次请求费用（核心）→ 缓存读取单价 → 1 天可用率（`uptime_last_1d`，高优先）→ 吞吐量 P50（最低优先级兜底，不按首字延迟过滤）→ 端点名。
 - **会话粘性与重选**：同一会话在 60 分钟内返回上次端点可沿用预计缓存（包含隐式缓存首轮预热）；切换端点时按冷缓存重建估算，若考虑缓存重建后新端点依然更划算（如原端点涨价），则允许切换。
-- **高精度白名单（不损失性能）**：默认只允许显式标为 `FP8`、`MXFP8`、`FP16`、`BF16`、`FP32` 的端点（排除 `FP4`、`MXFP4`、`NVFP4`、`INT4`、`FP6`、`INT8`），同时对大厂/原厂（如 `deepseek`、`cloudflare`、`fireworks`、`together`、`google-vertex`、`alibaba`、`deepinfra`、`baseten`、`meta`、`xiaomi`、`tencent`、`z-ai`、`minimax`、`moonshotai`、`x-ai`、`upstage` 等，可用 `OPENROUTER_ROUTER_TRUSTED_UNKNOWN` 自定义或 `OPENROUTER_ROUTER_ALLOW_TRUSTED_UNKNOWN=0` 关闭）放宽 `unknown` 精度标签。每次上游请求通过 `provider.quantizations` 锁定选中精度。
+- **高精度白名单（不损失性能）**：默认只允许显式标为 `FP8`、`MXFP8`、`FP16`、`BF16`、`FP32` 的端点（排除 `FP4`、`MXFP4`、`NVFP4`、`INT4`、`FP6`、`INT8`），同时仅对**超大云厂商与模型原厂**（`google-vertex`、`google-ai-studio`、`amazon-bedrock`、`azure`、`cloudflare`、`alibaba`、`baidu`、`nvidia`、`deepseek`、`openai`、`anthropic`、`meta`、`mistral`、`cohere`、`x-ai`、`xiaomi`、`tencent`、`z-ai`、`minimax`、`moonshotai`、`upstage`）放宽 `unknown` 精度标签（第三方算力商必须显式声明 `FP8+`）。可用 `OPENROUTER_ROUTER_TRUSTED_UNKNOWN` 自定义或 `OPENROUTER_ROUTER_ALLOW_TRUSTED_UNKNOWN=0` 关闭。
+- **冷启动一致性**：本机无历史样本时，CLI 按长程 Coding 稳态参考（100K 输入 / 1K 输出 + 官网命中率或默认 95% 缓存）估算费用，确保冷启动首轮选中的节点与启动界面 Top 1 一致。
 - **上下文与能力门槛**：默认要求 `context_length >= 272_000`（`OPENROUTER_ROUTER_MIN_CONTEXT` 可调），最大输出不做额外限制（仅校验满足本次请求的 `max_output_tokens`）。CLI 默认启用完整能力模式（`OPENROUTER_ROUTER_CAPABILITIES=full`，要求 `tools` + `structured_outputs` + `tool_choice.required`），也可切换为 `standard` 或 `request`（仅按本次请求所需参数校验）。
-- **分时价格与 Flex**：实时按当前时间套用 `pricing.overrides`（报价缓存 60 秒）；Flex 端点默认允许参与比价，同时在检查 `OPENROUTER_ROUTER_MAX_CACHE_READ` 时校验其回退到标准档的价格（也可通过 `OPENROUTER_ROUTER_EXCLUDE_FLEX=1` 或界面 `[f]` 排除）。
+- **分时价格与 Flex 自动冷却**：实时按当前时间套用 `pricing.overrides`（报价缓存 60 秒）；Flex 端点默认允许参与比价，若运行中观测到某 Flex 端点被上游静默回退到标准档计费，网关自动进入 **15 分钟冷却**，期间按其标准档价格参与比价（也可通过 `OPENROUTER_ROUTER_EXCLUDE_FLEX=1` 或界面 `[f]` 彻底排除）。
 - **审核与临时端点**：当加载到官网统计时，CLI 默认排除 `moderation_required`（强制审核）与 `is_provisional`（临时/试用）端点，均可在启动前界面或环境变量中关闭。
-- **回退策略**：默认仅在 OpenRouter 报告限流（429）或无符合条件端点（404）时尝试同等估算价的端点。可将 `OPENROUTER_ROUTER_FALLBACK_RATIO` 设为例如 `1.2`，允许尝试预计最多贵 20% 的端点。
+- **回退策略**：CLI 默认将 `OPENROUTER_ROUTER_FALLBACK_RATIO` 设为 `1.1`，在 OpenRouter 报告 429 限流或 404 无可用端点时，自动尝试预计贵不超过 10% 的次优端点。
 
 默认数据库位于 `~/.local/state/openrouter-cost-router/usage.sqlite`，也可用 `OPENROUTER_ROUTER_DB` 指定其他路径。`OPENROUTER_ROUTER_WINDOW` 可调整样本数。
 

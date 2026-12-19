@@ -3,7 +3,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+const RECENT_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+const RETENTION_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
 const ROW = 'endpoint, recorded_at AS recordedAt, input, cached, writes, output, reasoning';
 
 export function fingerprint(value) {
@@ -42,14 +43,37 @@ export function openHistory(path, scope) {
     ORDER BY recorded_at DESC, sequence DESC LIMIT 1`);
   const byResponse = db.prepare(`SELECT ${ROW} FROM usage
     WHERE scope = ? AND model = ? AND response = ?`);
+  const byEndpoint = db.prepare(`SELECT
+      endpoint,
+      COUNT(*) AS requests,
+      SUM(input) AS totalInput,
+      SUM(cached) AS totalCached,
+      SUM(writes) AS totalWrites,
+      SUM(output) AS totalOutput,
+      MAX(recorded_at) AS lastSeenAt
+    FROM usage
+    WHERE scope = ? AND model = ? AND recorded_at >= ?
+    GROUP BY endpoint
+    ORDER BY requests DESC, lastSeenAt DESC`);
   const insert = db.prepare(`INSERT OR IGNORE INTO usage (
     scope, model, endpoint, session, response, recorded_at, input, cached, writes, output, reasoning
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  db.prepare('DELETE FROM usage WHERE scope = ? AND recorded_at < ?').run(scope, Date.now() - MAX_AGE_MS);
+  db.prepare('DELETE FROM usage WHERE scope = ? AND recorded_at < ?').run(scope, Date.now() - RETENTION_AGE_MS);
 
   return {
     recent(model, limit, now) {
-      return recent.all(scope, model, now - MAX_AGE_MS, limit);
+      return recent.all(scope, model, now - RECENT_AGE_MS, limit);
+    },
+    stats(model, now = Date.now(), days = 30) {
+      const rows = byEndpoint.all(scope, model, now - days * 24 * 60 * 60 * 1_000);
+      return rows.map(row => ({
+        endpoint: row.endpoint,
+        requests: row.requests,
+        avgInput: row.totalInput / row.requests,
+        avgOutput: row.totalOutput / row.requests,
+        cacheHitRate: row.totalInput > 0 ? row.totalCached / row.totalInput : 0,
+        lastSeenAt: row.lastSeenAt,
+      }));
     },
     session(model, value) {
       return value ? lastForSession.get(scope, model, fingerprint(value)) : undefined;

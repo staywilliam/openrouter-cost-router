@@ -8,13 +8,15 @@ import { createGateway, fetchModelEndpoints, httpServer } from './gateway.mjs';
 import { fingerprint, openHistory } from './history.mjs';
 import { CAPABILITY_MODES, DEFAULT_MIN_CONTEXT_LENGTH, DEFAULT_TRUSTED_UNKNOWN, endpointModel } from './routing.mjs';
 import { attachTelemetry, fetchPageTelemetry } from './telemetry.mjs';
-import { renderDashboard, runPrelaunchUi } from './ui.mjs';
+import { renderDashboard, renderLocalStats, runPrelaunchUi } from './ui.mjs';
 
 const PROVIDER = 'openrouter-cost-router';
 export const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
+const COLD_START_SAMPLE = { input: 100_000, output: 1_000, reasoning: 300 };
 const HELP = `Usage
   node cli.mjs codex [--no-ui] [Codex arguments]
   node cli.mjs preview [model]
+  node cli.mjs stats [model]
   node cli.mjs serve [port]
 
 Required environment variable
@@ -25,15 +27,16 @@ Optional environment variables
   OPENROUTER_ROUTER_WINDOW                Recent requests sampled per model (default 40)
   OPENROUTER_ROUTER_MIN_CONTEXT           Minimum endpoint context length (default ${DEFAULT_MIN_CONTEXT_LENGTH})
   OPENROUTER_ROUTER_CAPABILITIES          Capability mode: full | standard | request (default full)
-  OPENROUTER_ROUTER_ALLOW_TRUSTED_UNKNOWN Allow trusted big-company unknown quantization: 1 | 0 (default 1)
+  OPENROUTER_ROUTER_ALLOW_TRUSTED_UNKNOWN Allow mega-cloud/first-party unknown quantization: 1 | 0 (default 1)
   OPENROUTER_ROUTER_TRUSTED_UNKNOWN       Comma-separated trusted provider slugs for unknown quantization
   OPENROUTER_ROUTER_EXCLUDE_MODERATED     Exclude endpoints requiring moderation: 1 | 0 (default 1)
   OPENROUTER_ROUTER_EXCLUDE_PROVISIONAL   Exclude provisional endpoints: 1 | 0 (default 1)
   OPENROUTER_ROUTER_EXCLUDE_FLEX          Exclude Flex tier endpoints unless requested: 1 | 0 (default 0)
   OPENROUTER_ROUTER_CACHE_MODE            Cache estimate mode: auto | local | platform (default auto)
+  OPENROUTER_ROUTER_COLD_START_CACHE_RATE Expected future cache hit rate on cold start (default 0.95)
   OPENROUTER_ROUTER_USE_TELEMETRY         Fetch OpenRouter model page stats (with fallback): 1 | 0 (default 1)
   OPENROUTER_ROUTER_MAX_CACHE_READ        Maximum cache-read dollars per million tokens
-  OPENROUTER_ROUTER_FALLBACK_RATIO        Maximum fallback estimate / best estimate (default 1)
+  OPENROUTER_ROUTER_FALLBACK_RATIO        Maximum fallback estimate / best estimate (default 1.1)
   OPENROUTER_ROUTER_IGNORE                Comma-separated provider or endpoint slugs
   OPENROUTER_ROUTER_NO_UI                 Skip the pre-launch interactive UI: 1 | 0 (default 0)
   OPENROUTER_ROUTER_DB                    Path to the local usage database
@@ -158,11 +161,13 @@ function loadOptions() {
     excludeFlex: boolEnv('OPENROUTER_ROUTER_EXCLUDE_FLEX', false),
     cacheMode: enumEnv('OPENROUTER_ROUTER_CACHE_MODE', ['auto', 'local', 'platform'], 'auto'),
     coldStartCacheRate: numberEnv('OPENROUTER_ROUTER_COLD_START_CACHE_RATE', 0.95, value => value >= 0 && value <= 1),
+    coldStartSample: COLD_START_SAMPLE,
     useTelemetry: boolEnv('OPENROUTER_ROUTER_USE_TELEMETRY', true),
     maxCacheRead: numberEnv('OPENROUTER_ROUTER_MAX_CACHE_READ', undefined, value => value >= 0),
-    fallbackRatio: numberEnv('OPENROUTER_ROUTER_FALLBACK_RATIO', 1, value => value >= 1),
+    fallbackRatio: numberEnv('OPENROUTER_ROUTER_FALLBACK_RATIO', 1.1, value => value >= 1),
     ignore: listEnv('OPENROUTER_ROUTER_IGNORE', []),
     only: [],
+    onlyByModel: {},
   };
 }
 
@@ -171,9 +176,10 @@ async function main([command = 'codex', ...args]) {
     console.log(HELP);
     return;
   }
-  if (!['codex', 'serve', 'preview'].includes(command)
+  if (!['codex', 'serve', 'preview', 'stats'].includes(command)
     || command === 'serve' && args.length > 1
-    || command === 'preview' && args.length > 1) {
+    || command === 'preview' && args.length > 1
+    || command === 'stats' && args.length > 1) {
     throw new Error(HELP);
   }
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
@@ -185,6 +191,12 @@ async function main([command = 'codex', ...args]) {
   const history = openHistory(databasePath, fingerprint(apiKey));
 
   try {
+    if (command === 'stats') {
+      const targetModel = endpointModel({ model: args[0] || process.env.OPENROUTER_ROUTER_MODEL || DEFAULT_MODEL });
+      console.log(renderLocalStats({ model: targetModel, stats: history.stats(targetModel) }));
+      return;
+    }
+
     if (command === 'preview') {
       const targetModel = args[0] || process.env.OPENROUTER_ROUTER_MODEL || DEFAULT_MODEL;
       const snapshot = await loadModelSnapshot({ apiKey, model: targetModel, useTelemetry: options.useTelemetry });
@@ -194,6 +206,7 @@ async function main([command = 'codex', ...args]) {
         endpoints: snapshot.endpoints,
         telemetryLoaded: snapshot.telemetryLoaded,
         history: recent,
+        localStats: history.stats(snapshot.baseModel),
         options,
       });
       console.log(text);
@@ -216,6 +229,7 @@ async function main([command = 'codex', ...args]) {
             endpoints: snapshot.endpoints,
             telemetryLoaded: snapshot.telemetryLoaded,
             history: recent,
+            localStats: history.stats(snapshot.baseModel),
             initialOptions: options,
             reload: async () => {
               try {
