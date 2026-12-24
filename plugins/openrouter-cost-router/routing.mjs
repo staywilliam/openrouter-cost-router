@@ -1,7 +1,6 @@
 const PER_MILLION = 1_000_000;
 // OpenRouter's session affinity window is a routing heuristic, not a cache TTL.
 const SESSION_AFFINITY_MS = 60 * 60_000;
-const TELEMETRY_PRIOR_SAMPLES = 5;
 export const DEFAULT_MIN_CONTEXT_LENGTH = 272_000;
 export const HIGH_PRECISION_FORMATS = ['fp8', 'mxfp8', 'fp16', 'bf16', 'fp32'];
 export const DEFAULT_TRUSTED_UNKNOWN = [
@@ -113,37 +112,19 @@ function providerForecasts(samples, tag, ownSamples, telemetry, options, isColdS
   const platformHit = typeof telemetry?.cacheHitRate === 'number'
     && telemetry.cacheHitRate >= 0 && telemetry.cacheHitRate <= 1
     ? telemetry.cacheHitRate : null;
-  const coldFallbackHit = typeof options.coldStartCacheRate === 'number'
+  const fallbackHit = typeof options.coldStartCacheRate === 'number'
     && options.coldStartCacheRate > 0 && options.coldStartCacheRate <= 1
     ? options.coldStartCacheRate : null;
-  const own = ownSamples && averageUsage(ownSamples);
-  const ownCount = ownSamples?.length ?? 0;
+  // Use one comparable steady-state cache hit rate across all endpoints so a
+  // single cold Turn-1 sample never penalizes the endpoint that served it.
+  const steadyHit = mode === 'local'
+    ? (isColdStart ? fallbackHit : null)
+    : (platformHit ?? fallbackHit);
+  const own = mode === 'local' && ownSamples ? averageUsage(ownSamples) : null;
 
   return samples.map(sample => {
-    if (mode === 'platform' && platformHit !== null) {
-      const cached = sample.input * platformHit;
-      const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
-      return { ...sample, cached, writes };
-    }
-    if (isColdStart) {
-      const futureHit = mode === 'local' ? coldFallbackHit : (platformHit ?? coldFallbackHit);
-      if (futureHit !== null) {
-        return { ...sample, cached: sample.input * futureHit, writes: 0 };
-      }
-      return sample;
-    }
-    if (mode === 'auto' && platformHit !== null) {
-      if (own?.input > 0) {
-        // Blend sparse local history (e.g. a single cold-start turn) with the
-        // platform steady-state hit rate so one cold turn does not penalize a provider.
-        const ownHit = own.cached / own.input;
-        const blendedHit = (ownCount * ownHit + TELEMETRY_PRIOR_SAMPLES * platformHit)
-          / (ownCount + TELEMETRY_PRIOR_SAMPLES);
-        const cached = sample.input * blendedHit;
-        const writes = Math.min(sample.input * own.writes / own.input, Math.max(0, sample.input - cached));
-        return { ...sample, cached, writes };
-      }
-      const cached = sample.input * platformHit;
+    if (steadyHit !== null) {
+      const cached = sample.input * steadyHit;
       const writes = Math.min(sample.writes, Math.max(0, sample.input - cached));
       return { ...sample, cached, writes };
     }
@@ -418,7 +399,9 @@ export function rankEndpoints({ endpoints, body, history, session, continuation,
     if (continuation && continuation.endpoint !== tag) continue;
 
     const sameEndpoint = previous?.endpoint === tag;
-    const cold = previous && !(active && sameEndpoint);
+    // Only penalize switching away from a still-active (<60m) session's endpoint;
+    // once a stateless session expires, all endpoints compete on steady-state cached cost.
+    const cold = Boolean(continuation ? !active : (active && !sameEndpoint));
     const reusableWrites = active && sameEndpoint && previous.cached === 0 ? previous.writes : 0;
     const ownSamples = samplesByEndpoint.get(tag) ?? (sameEndpoint ? [previous] : undefined);
     // Rows sharing both tag and precision cannot be pinned separately.

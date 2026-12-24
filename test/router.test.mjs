@@ -52,9 +52,11 @@ test('after a pause, another endpoint must rebuild the prefix even if its reads 
   assert.equal(change.forecast.cached, 0);
   assert.equal(change.forecast.writes, 850);
   assert.ok(Math.abs(change.estimatedUsd * 1e6 - 1860) < 1e-8);
+  // Once the 60-minute session affinity window expires, all endpoints re-compete
+  // on steady-state cached cost instead of collapsing to 0% cache.
   const expired = rank(60);
-  assert.ok(expired.every(candidate => candidate.forecast.cached === 0));
-  assert.equal(expired.find(candidate => candidate.tag === 'current').forecast.writes, 50);
+  assert.equal(expired[0].tag, 'other');
+  assert.ok(expired.every(candidate => candidate.forecast.cached === 800));
 });
 
 test('a write-only first turn can warm the original endpoint for a continuation', () => {
@@ -637,6 +639,53 @@ test('cold start evaluates future cache hits with steady-state sample and a sing
     options: { coldStartCacheRate: 0.95, coldStartSample: { input: 100_000, output: 1_000, reasoning: 300 } },
   });
   assert.equal(nextSession[0].tag, 'cloudflare');
+});
+
+test('expired sessions (>60m) and cold Turn-1 samples do not fall back to expensive-cache providers', () => {
+  const endpoints = [
+    endpoint('particle-ai/us', 0.0575, 0.45, 0.00492, {
+      quantization: 'fp8', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.948, moderationRequired: false, isProvisional: false },
+    }),
+    endpoint('morph/fp8', 0.069, 0.265, 0.0020, {
+      quantization: 'fp8', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.953, moderationRequired: false, isProvisional: false },
+    }),
+    endpoint('stepfun/fp8', 0.075, 0.30, 0.0015, {
+      quantization: 'fp8', context_length: 1_048_576,
+      telemetry: { cacheHitRate: 0.966, moderationRequired: false, isProvisional: false },
+    }),
+  ];
+  const oldSession = {
+    endpoint: 'morph/fp8', recordedAt: AT, input: 11_553, cached: 0, writes: 0, output: 10, reasoning: 0,
+  };
+  // 17 hours later on the same session: must evaluate steady-state cached cost,
+  // not 0%-cache raw input price (particle-ai/us), and must not penalize morph/fp8 for 1 cold turn.
+  const ranked = rankEndpoints({
+    endpoints,
+    body: { model: MODEL, input: 'hi' },
+    history: [oldSession],
+    session: oldSession,
+    options: { coldStartCacheRate: 0.95 },
+    now: new Date(AT + 17 * 60 * 60_000),
+  });
+  assert.equal(ranked[0].tag, 'stepfun/fp8');
+  assert.equal(ranked[1].tag, 'morph/fp8');
+  assert.equal(ranked[2].tag, 'particle-ai/us');
+
+  // Even if telemetry scrape fails completely, coldStartCacheRate (95%) keeps all endpoints
+  // on the same steady-state footing instead of dropping back to 0% cache.
+  const noTelemetry = endpoints.map(({ telemetry, ...rest }) => rest);
+  const rankedFallback = rankEndpoints({
+    endpoints: noTelemetry,
+    body: { model: MODEL, input: 'hi' },
+    history: [oldSession],
+    session: oldSession,
+    options: { coldStartCacheRate: 0.95 },
+    now: new Date(AT + 17 * 60 * 60_000),
+  });
+  assert.notEqual(rankedFallback[0].tag, 'particle-ai/us');
+  assert.ok(rankedFallback[0].forecast.cached > 10_000);
 });
 
 test('flex shedding triggers a 15-minute cooldown priced at the standard sibling tier and history.stats summarizes endpoints', async t => {

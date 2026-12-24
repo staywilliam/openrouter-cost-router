@@ -41,9 +41,9 @@ node /home/orangepi/code/openrouter-cost-router/plugins/openrouter-cost-router/c
 
 ## 路由规则
 
-- **费用估算与缓存命中率**：读取所选模型的端点报价，使用同一 API Key 最近七天经过此网关的该模型请求（默认最近 40 条）。对于本机已有样本的端点优先使用本机实测缓存读写比例；对于尚未调用过的端点，若加载到了 OpenRouter 模型页的官网真实缓存命中率统计（`OPENROUTER_ROUTER_CACHE_MODE=auto`），会用该端点的官网命中率估算有效输入费用；若官网统计不可用则自动静默降级为纯官方 API 报价，不阻断请求。
+- **费用估算与缓存命中率**：读取所选模型的端点报价，结合最近七天经过此网关的该模型平均输入/输出长度（默认最近 40 条；无样本时按 100K 输入 / 1K 输出稳态基准）。在默认 `OPENROUTER_ROUTER_CACHE_MODE=auto` 下，所有候选端点统一按 OpenRouter 官网实测缓存命中率（缺失或官网统计不可用时统一按默认 95% 稳态命中率）计算单次预期费用，避免单次冷启动首轮拉低某端点评分。
 - **排序优先级**：预计单次请求费用（核心）→ 缓存读取单价 → 1 天可用率（`uptime_last_1d`，高优先）→ 吞吐量 P50（最低优先级兜底，不按首字延迟过滤）→ 端点名。
-- **会话粘性与重选**：同一会话在 60 分钟内返回上次端点可沿用预计缓存（包含隐式缓存首轮预热）；切换端点时按冷缓存重建估算，若考虑缓存重建后新端点依然更划算（如原端点涨价），则允许切换。
+- **会话粘性与重选**：同一会话在 60 分钟活跃窗口内优先沿用上次端点（保留热缓存，包含隐式缓存首轮预热），切去其他端点按冷缓存重建估价（仅当原端点涨价离谱、重建后新端点仍更便宜时才切）；会话超过 60 分钟过期后与新会话一致，所有端点重新按稳态缓存成本公平比价。
 - **高精度白名单（不损失性能）**：默认只允许显式标为 `FP8`、`MXFP8`、`FP16`、`BF16`、`FP32` 的端点（排除 `FP4`、`MXFP4`、`NVFP4`、`INT4`、`FP6`、`INT8`），同时仅对**超大云厂商与模型原厂**（`google-vertex`、`google-ai-studio`、`amazon-bedrock`、`azure`、`cloudflare`、`alibaba`、`baidu`、`nvidia`、`deepseek`、`openai`、`anthropic`、`meta`、`mistral`、`cohere`、`x-ai`、`xiaomi`、`tencent`、`z-ai`、`minimax`、`moonshotai`、`upstage`）放宽 `unknown` 精度标签（第三方算力商必须显式声明 `FP8+`）。可用 `OPENROUTER_ROUTER_TRUSTED_UNKNOWN` 自定义或 `OPENROUTER_ROUTER_ALLOW_TRUSTED_UNKNOWN=0` 关闭。
 - **冷启动一致性**：本机无历史样本时，CLI 按长程 Coding 稳态参考（100K 输入 / 1K 输出 + 官网命中率或默认 95% 缓存）估算费用，确保冷启动首轮选中的节点与启动界面 Top 1 一致。
 - **上下文与能力门槛**：默认要求 `context_length >= 272_000`（`OPENROUTER_ROUTER_MIN_CONTEXT` 可调），最大输出不做额外限制（仅校验满足本次请求的 `max_output_tokens`）。CLI 默认启用完整能力模式（`OPENROUTER_ROUTER_CAPABILITIES=full`，要求 `tools` + `structured_outputs` + `tool_choice.required`），也可切换为 `standard` 或 `request`（仅按本次请求所需参数校验）。

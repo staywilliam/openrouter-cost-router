@@ -26,7 +26,7 @@ const CAPABILITY_SHORT = {
 };
 
 const CACHE_MODE_LABELS = {
-  auto: '综合 (优先本地，未用过参考官网命中率)',
+  auto: '稳态估价 (官网真实命中率，缺失时用默认缓存率)',
   local: '仅本地历史/基准',
   platform: '纯官网真实命中率',
 };
